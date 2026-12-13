@@ -167,17 +167,25 @@ impl HostControl {
 
     fn approve(&self) -> io::Result<()> {
         let mut access = self.access.lock().expect("permission lock");
-        if *access == Access::Disconnected {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "The guest disconnected.",
-            ));
-        }
-        if *access != Access::Requested {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "No guest control request is pending.",
-            ));
+        match *access {
+            Access::Requested => {}
+            Access::Granted(_) => {
+                drop(access);
+                eprintln!("\r\n[RustShare] Guest already has control.");
+                return Ok(());
+            }
+            Access::Disconnected => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "The guest disconnected.",
+                ));
+            }
+            Access::ReadOnly => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "The guest is read-only and has no pending request.",
+                ));
+            }
         }
         let grant = crate::windows::new_grant_id()?;
         *access = Access::Granted(grant);

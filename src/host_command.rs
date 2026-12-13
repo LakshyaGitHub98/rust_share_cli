@@ -30,7 +30,7 @@ pub(crate) struct Code {
 
 impl Code {
     pub(crate) fn parse(value: &str) -> Option<Self> {
-        let (port, secret) = value.split_once('-')?;
+        let (port, secret) = value.trim().split_once('-')?;
         if secret.len() != 32 || !secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
@@ -64,7 +64,9 @@ impl Code {
                 );
                 Ok(())
             }
-            NO_REQUEST => Err(io::Error::other("No guest control request is pending.")),
+            NO_REQUEST => Err(io::Error::other(
+                "The guest is read-only and has no pending request. The guest can request control on join with '--request-control'.",
+            )),
             GUEST_GONE => Err(io::Error::other("The guest disconnected.")),
             INVALID_CODE => Err(io::Error::other(
                 "The private host control code is incorrect.",
@@ -140,5 +142,18 @@ impl Server {
             Err(_) => FAILED,
         };
         stream.write_all(&[response])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Code;
+
+    #[test]
+    fn accepts_whitespace_around_a_pasted_code() {
+        let code = Code::parse("  12345-0123456789abcdef0123456789abcdef\r\n").unwrap();
+        assert_eq!(code.port.get(), 12345);
+        assert_eq!(code.secret, 0x0123456789abcdef0123456789abcdef);
+        assert!(Code::parse("12345- 0123456789abcdef0123456789abcdef").is_none());
     }
 }
