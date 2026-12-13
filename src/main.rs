@@ -5,7 +5,11 @@ mod keyboard;
 mod local;
 mod protocol;
 #[cfg(windows)]
+mod relay;
+#[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_tls;
 
 use std::{env, ffi::OsString, num::NonZeroU16, process::ExitCode};
 
@@ -17,6 +21,7 @@ Usage: rustshare <COMMAND>
 Commands:
   host        Open a shared Windows shell for one local viewer
   join CODE   Watch the shell using the code printed by host
+  relay       Run a TLS relay for internet sessions
   approve     Approve using the private host control code
   revoke      Revoke using the private host control code
 
@@ -47,7 +52,25 @@ Usage: rustshare join <CODE> [--request-control]
 Options:
   -h, --help  Print help";
 
+#[cfg(windows)]
+const RELAY_HELP: &str = "\
+Run a TLS relay on a Windows server. Both peers make outbound TLS connections.
+
+Usage: rustshare relay <IP:PORT> <CERTIFICATE.pfx>
+
+The PFX must include the server certificate and private key. Provide its password
+in the RUSTSHARE_PFX_PASSWORD environment variable. The selected TCP port must be
+reachable by both peers. The relay can read traffic, so run it on a server you trust.
+
+Options:
+  -h, --help  Print help";
+
 enum Command {
+    #[cfg(windows)]
+    Relay {
+        bind: std::net::SocketAddr,
+        pfx: OsString,
+    },
     Host,
     Join {
         code: NonZeroU16,
@@ -73,6 +96,25 @@ fn parse_command(arguments: &[OsString]) -> Result<Command, &'static str> {
         }
         [command, argument] if command == "join" && is_help(argument) => {
             Ok(Command::Help(JOIN_HELP))
+        }
+        #[cfg(windows)]
+        [command, argument] if command == "relay" && is_help(argument) => {
+            Ok(Command::Help(RELAY_HELP))
+        }
+        #[cfg(windows)]
+        [command, bind, pfx] if command == "relay" => {
+            let bind = bind
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .ok_or("Give the relay a listen address, for example 0.0.0.0:443.")?;
+            Ok(Command::Relay {
+                bind,
+                pfx: pfx.clone(),
+            })
+        }
+        #[cfg(windows)]
+        [command, ..] if command == "relay" => {
+            Err("Usage: rustshare relay <IP:PORT> <CERTIFICATE.pfx>")
         }
         [command, code, options @ ..] if command == "join" => {
             let request_control = match options {
@@ -133,6 +175,8 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Command::Host => ("host a local session", local::host()),
+        #[cfg(windows)]
+        Command::Relay { bind, pfx } => ("run the TLS relay", relay::serve(bind, &pfx)),
         Command::Join {
             code,
             request_control,

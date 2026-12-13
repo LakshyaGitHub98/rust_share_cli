@@ -267,7 +267,7 @@ impl PseudoConsole {
     }
 
     fn spawn_command_prompt(&self) -> io::Result<OwnedHandle> {
-        let application = system_command_prompt()?;
+        let application = system_executable("cmd.exe")?;
         let mut command_line: Vec<u16> = "cmd.exe /D\0".encode_utf16().collect();
         let mut attributes = AttributeList::new()?;
         let mut startup = StartupInfoEx {
@@ -319,7 +319,7 @@ impl Drop for PseudoConsole {
     }
 }
 
-fn system_command_prompt() -> io::Result<Vec<u16>> {
+pub(crate) fn system_executable(relative: &str) -> io::Result<Vec<u16>> {
     let mut directory = vec![0; 260];
     // SAFETY: The buffer holds the given number of writable UTF-16 units.
     let length =
@@ -333,7 +333,9 @@ fn system_command_prompt() -> io::Result<Vec<u16>> {
         ));
     }
     directory.truncate(length);
-    directory.extend("\\cmd.exe\0".encode_utf16());
+    directory.push(b'\\' as u16);
+    directory.extend(relative.encode_utf16());
+    directory.push(0);
     Ok(directory)
 }
 
