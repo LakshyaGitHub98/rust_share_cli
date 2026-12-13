@@ -4,7 +4,8 @@ use std::{
     time::Duration,
 };
 
-const STREAM_HEADER: &[u8; 16] = b"rustshare-view1\n";
+use crate::protocol;
+
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(windows)]
@@ -20,7 +21,7 @@ pub fn host() -> io::Result<()> {
     let (mut viewer, _) = listener.accept()?;
     drop(listener);
     viewer.set_write_timeout(Some(SOCKET_TIMEOUT))?;
-    viewer.write_all(STREAM_HEADER)?;
+    viewer.write_all(protocol::HEADER)?;
     println!("Viewer connected. Type 'exit' in the shared shell to finish.");
     io::stdout().flush()?;
     crate::windows::run_shell(viewer)
@@ -39,9 +40,9 @@ pub fn join(port: u16) -> io::Result<()> {
         TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), SOCKET_TIMEOUT)?;
     stream.shutdown(Shutdown::Write)?;
     stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
-    let mut header = [0; STREAM_HEADER.len()];
+    let mut header = [0; protocol::HEADER.len()];
     stream.read_exact(&mut header)?;
-    if &header != STREAM_HEADER {
+    if &header != protocol::HEADER {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "That port is not a RustShare session.",
@@ -53,54 +54,69 @@ pub fn join(port: u16) -> io::Result<()> {
     let _output_mode = crate::windows::ConsoleMode::output()?;
 
     eprintln!("Connected in read-only mode. Press Ctrl+C to leave.");
-    stream_output(stream, None)
+    let mut output = TerminalOutput::default();
+    let mut payload = Vec::new();
+    while let Some(kind) = protocol::receive(&mut stream, &mut payload)? {
+        if kind != protocol::OUTPUT {
+            return Err(protocol::invalid_frame());
+        }
+        output.write(&payload)?;
+    }
+    output.finish()
 }
 
-pub(crate) fn stream_output(
-    mut source: impl Read,
-    mut viewer: Option<TcpStream>,
-) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    let drain_on_display_error = viewer.is_some();
+#[cfg(windows)]
+pub(crate) fn stream_output(mut source: impl Read, viewer: TcpStream) -> io::Result<()> {
+    let mut viewer = Some(viewer);
+    let mut output = TerminalOutput::default();
     let mut display = Ok(());
-    let mut buffer = [0; 8192];
-    let mut pending = 0;
+    let mut buffer = [0; protocol::MAX_PAYLOAD];
 
     loop {
-        let count = source.read(&mut buffer[pending..])?;
+        let count = source.read(&mut buffer)?;
         if count == 0 {
-            return display.and_then(|()| {
-                if pending != 0 {
-                    stdout.write_all("�".as_bytes())?;
-                }
-                stdout.flush()
-            });
+            return display.and_then(|()| output.finish());
         }
-        let end = pending + count;
+        let bytes = &buffer[..count];
 
         // A disconnected or stalled viewer must not stop the host shell.
         if let Some(socket) = &mut viewer
-            && socket.write_all(&buffer[pending..end]).is_err()
+            && protocol::send(socket, protocol::OUTPUT, bytes).is_err()
         {
             viewer = None;
         }
-
-        // Windows console writes need complete UTF-8 characters. TCP and pipe
-        // reads can split a character between chunks.
-        let complete = match std::str::from_utf8(&buffer[..end]) {
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            _ => end,
-        };
         if display.is_ok() {
-            let text = String::from_utf8_lossy(&buffer[..complete]);
-            display = stdout
-                .write_all(text.as_bytes())
-                .and_then(|()| stdout.flush());
-            if !drain_on_display_error && display.is_err() {
-                return display;
-            }
+            display = output.write(bytes);
         }
-        buffer.copy_within(complete..end, 0);
-        pending = end - complete;
+    }
+}
+
+#[derive(Default)]
+struct TerminalOutput {
+    buffer: Vec<u8>,
+}
+
+impl TerminalOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.buffer.extend_from_slice(bytes);
+        // Pipe reads can split UTF-8 characters, which Windows console writes
+        // must receive whole. Keep the incomplete suffix for the next frame.
+        let complete = match std::str::from_utf8(&self.buffer) {
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            _ => self.buffer.len(),
+        };
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(String::from_utf8_lossy(&self.buffer[..complete]).as_bytes())?;
+        stdout.flush()?;
+        self.buffer.drain(..complete);
+        Ok(())
+    }
+
+    fn finish(self) -> io::Result<()> {
+        let mut stdout = io::stdout().lock();
+        if !self.buffer.is_empty() {
+            stdout.write_all("�".as_bytes())?;
+        }
+        stdout.flush()
     }
 }

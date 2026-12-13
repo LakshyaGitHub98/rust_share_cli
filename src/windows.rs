@@ -49,7 +49,7 @@ pub fn run_shell(viewer: TcpStream) -> io::Result<()> {
 
     let output = thread::Builder::new()
         .name("shell-output".into())
-        .spawn(move || crate::local::stream_output(host_output, Some(viewer)))?;
+        .spawn(move || crate::local::stream_output(host_output, viewer))?;
 
     // The input reader may be blocked on a keystroke when the shell exits.
     // Leave it detached so it cannot delay process exit or mode restoration.

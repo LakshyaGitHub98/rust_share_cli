@@ -1,4 +1,5 @@
 mod local;
+mod protocol;
 #[cfg(windows)]
 mod windows;
 
