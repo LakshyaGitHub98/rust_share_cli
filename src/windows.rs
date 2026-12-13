@@ -15,7 +15,7 @@ use std::{
     thread,
 };
 
-use crate::control::HostControl;
+use crate::{control::HostControl, host_command};
 
 const STD_INPUT_HANDLE: u32 = (-10_i32) as u32;
 const STD_OUTPUT_HANDLE: u32 = (-11_i32) as u32;
@@ -37,22 +37,7 @@ static ORIGINAL_OUTPUT_MODE: AtomicU32 = AtomicU32::new(0);
 pub(crate) fn new_grant_id() -> io::Result<u64> {
     let mut bytes = [0; size_of::<u64>()];
     loop {
-        // SAFETY: The system RNG accepts a null algorithm handle when this
-        // flag is set. The buffer is writable for the supplied length.
-        let status = unsafe {
-            BCryptGenRandom(
-                null_mut(),
-                bytes.as_mut_ptr(),
-                bytes.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status < 0 {
-            return Err(io::Error::other(format!(
-                "Windows RNG failed (NTSTATUS {:#010x}).",
-                status as u32
-            )));
-        }
+        random_bytes(&mut bytes)?;
         let grant = u64::from_ne_bytes(bytes);
         if grant != 0 {
             return Ok(grant);
@@ -60,16 +45,42 @@ pub(crate) fn new_grant_id() -> io::Result<u64> {
     }
 }
 
+pub(crate) fn random_bytes(bytes: &mut [u8]) -> io::Result<()> {
+    let length = u32::try_from(bytes.len())
+        .map_err(|_| io::Error::other("Windows RNG buffer is too large."))?;
+    // SAFETY: The system RNG accepts a null algorithm handle with this flag.
+    // The buffer is writable for the full supplied length.
+    let status = unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            bytes.as_mut_ptr(),
+            length,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::other(format!(
+            "Windows RNG failed (NTSTATUS {:#010x}).",
+            status as u32
+        )));
+    }
+    Ok(())
+}
+
 #[link(name = "bcrypt")]
 unsafe extern "system" {
     fn BCryptGenRandom(algorithm: RawHandle, buffer: *mut u8, length: u32, flags: u32) -> i32;
 }
 
-pub fn run_shell(viewer: TcpStream) -> io::Result<()> {
+pub fn run_shell(
+    viewer: TcpStream,
+    control_server: host_command::Server,
+    host_code: String,
+) -> io::Result<()> {
     let _output_mode = ConsoleMode::output()?;
     let _input_mode = ConsoleMode::input()?;
     let viewer_reader = viewer.try_clone()?;
-    let (control, input) = HostControl::new(viewer);
+    let (control, input) = HostControl::new(viewer, host_code);
     let (pty_input, host_input) = pipe()?;
     let (host_output, pty_output) = pipe()?;
     let console = PseudoConsole::new(&pty_input, &pty_output)?;
@@ -94,6 +105,10 @@ pub fn run_shell(viewer: TcpStream) -> io::Result<()> {
     // The input reader may be blocked on a keystroke when the shell exits.
     // Leave it detached so it cannot delay process exit or mode restoration.
     let session = (|| {
+        let command_control = Arc::downgrade(&control);
+        thread::Builder::new()
+            .name("host-commands".into())
+            .spawn(move || control_server.run(command_control))?;
         let shell_control = Arc::downgrade(&control);
         thread::Builder::new()
             .name("shell-input".into())

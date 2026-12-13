@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::{
+    host_command,
     keyboard::{self, Action, Event},
     protocol::{self, MAX_INPUT},
 };
@@ -29,15 +30,19 @@ pub(crate) struct ShellInput {
 
 pub(crate) struct HostControl {
     access: Mutex<Access>,
+    control_changes: Mutex<()>,
+    host_code: String,
     viewer: Mutex<TcpStream>,
     input: SyncSender<ShellInput>,
 }
 
 impl HostControl {
-    pub(crate) fn new(viewer: TcpStream) -> (Arc<Self>, Receiver<ShellInput>) {
+    pub(crate) fn new(viewer: TcpStream, host_code: String) -> (Arc<Self>, Receiver<ShellInput>) {
         let (input, receiver) = mpsc::sync_channel(32);
         let control = Self {
             access: Mutex::new(Access::ReadOnly),
+            control_changes: Mutex::new(()),
+            host_code,
             viewer: Mutex::new(viewer),
             input,
         };
@@ -75,8 +80,12 @@ impl HostControl {
         keyboard::listen(input, &keyboard::HOST, |event| {
             match event {
                 Event::Input(bytes) => self.enqueue(bytes, None)?,
-                Event::Shortcut(Action::RequestOrApprove) => self.approve(),
-                Event::Shortcut(Action::Revoke) => self.revoke(),
+                Event::Shortcut(Action::RequestOrApprove) => {
+                    self.handle_shortcut(host_command::Action::Approve)
+                }
+                Event::Shortcut(Action::Revoke) => {
+                    self.handle_shortcut(host_command::Action::Revoke)
+                }
                 Event::Shortcut(Action::Leave) => unreachable!("Leave is a guest shortcut"),
             }
             Ok(())
@@ -135,36 +144,58 @@ impl HostControl {
         *access = Access::Requested;
         drop(access);
         eprintln!("\r\n[RustShare] Guest requests control. ~g approves. ~r denies.");
+        eprintln!(
+            "[RustShare] From a separate prompt, run 'rustshare approve {}' or use revoke with the same private code.",
+            self.host_code
+        );
     }
 
-    fn approve(&self) {
-        let mut access = self.access.lock().expect("permission lock");
-        if *access != Access::Requested {
-            drop(access);
-            eprintln!("\r\n[RustShare] No guest control request is pending.");
-            return;
+    fn handle_shortcut(&self, action: host_command::Action) {
+        if let Err(error) = self.apply(action) {
+            eprintln!("\r\n[RustShare] {error}");
         }
-        let grant = match crate::windows::new_grant_id() {
-            Ok(grant) => grant,
-            Err(error) => {
-                drop(access);
-                eprintln!("\r\n[RustShare] Could not approve control. {error}");
-                return;
-            }
-        };
+    }
+
+    pub(crate) fn apply(&self, action: host_command::Action) -> io::Result<()> {
+        // Keep changes and notifications in order if keyboard and CLI actions overlap.
+        let _changes = self.control_changes.lock().expect("control changes lock");
+        match action {
+            host_command::Action::Approve => self.approve(),
+            host_command::Action::Revoke => self.revoke(),
+        }
+    }
+
+    fn approve(&self) -> io::Result<()> {
+        let mut access = self.access.lock().expect("permission lock");
+        if *access == Access::Disconnected {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "The guest disconnected.",
+            ));
+        }
+        if *access != Access::Requested {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "No guest control request is pending.",
+            ));
+        }
+        let grant = crate::windows::new_grant_id()?;
         *access = Access::Granted(grant);
         drop(access);
-        if self.send(protocol::GRANTED, &grant.to_be_bytes()) {
-            eprintln!("\r\n[RustShare] Guest control approved. ~r takes it back.");
+        if !self.send(protocol::GRANTED, &grant.to_be_bytes()) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "The guest disconnected.",
+            ));
         }
+        eprintln!("\r\n[RustShare] Guest control approved. ~r takes it back.");
+        Ok(())
     }
 
-    fn revoke(&self) {
+    fn revoke(&self) -> io::Result<()> {
         let mut access = self.access.lock().expect("permission lock");
         if !matches!(*access, Access::Requested | Access::Granted(_)) {
-            drop(access);
-            eprintln!("\r\n[RustShare] No guest control to revoke.");
-            return;
+            return Ok(());
         }
         // Close the input gate before notifying the guest, even if it has
         // stopped reading from the socket.
@@ -172,6 +203,7 @@ impl HostControl {
         drop(access);
         eprintln!("\r\n[RustShare] Guest is read-only.");
         self.send(protocol::REVOKED, &[]);
+        Ok(())
     }
 
     pub(crate) fn send(&self, kind: u8, payload: &[u8]) -> bool {

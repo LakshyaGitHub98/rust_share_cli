@@ -1,5 +1,6 @@
 #[cfg(windows)]
 mod control;
+mod host_command;
 mod keyboard;
 mod local;
 mod protocol;
@@ -16,16 +17,19 @@ Usage: rustshare <COMMAND>
 Commands:
   host        Open a shared Windows shell for one local viewer
   join CODE   Watch the shell using the code printed by host
+  approve     Approve using the private host control code
+  revoke      Revoke using the private host control code
 
 Options:
   -h, --help  Print help
 
-Use two terminal windows on the same computer.";
+Use terminals on the same computer.";
 
 const HOST_HELP: &str = "\
 Wait for one local viewer, then open a new Windows Command Prompt.
-Approve with ~g or Ctrl+G. Revoke or deny with ~r or Ctrl+R.
-Type ~ shortcuts at the start of a line, without pressing Enter.
+From a separate local prompt, use 'rustshare approve CONTROL_CODE' or
+'rustshare revoke CONTROL_CODE'. Keep the host control code private.
+Inside the host window, ~g approves and ~r revokes at a fresh prompt.
 
 Usage: rustshare host
 
@@ -33,18 +37,25 @@ Options:
   -h, --help  Print help";
 
 const JOIN_HELP: &str = "\
-Request control with ~g or Ctrl+G. Leave with ~. or Ctrl+].
-Type ~ shortcuts at the start of a line, without pressing Enter.
+Use --request-control to ask the host as soon as you join.
+Inside the viewer, type ~g to request or ~. to leave, without Enter.
 Use the numeric code printed by 'rustshare host'.
 
-Usage: rustshare join <CODE>
+Usage: rustshare join <CODE> [--request-control]
 
 Options:
   -h, --help  Print help";
 
 enum Command {
     Host,
-    Join { code: NonZeroU16 },
+    Join {
+        code: NonZeroU16,
+        request_control: bool,
+    },
+    HostControl {
+        code: host_command::Code,
+        action: host_command::Action,
+    },
     Help(&'static str),
 }
 
@@ -62,20 +73,45 @@ fn parse_command(arguments: &[OsString]) -> Result<Command, &'static str> {
         [command, argument] if command == "join" && is_help(argument) => {
             Ok(Command::Help(JOIN_HELP))
         }
-        [command, code] if command == "join" => {
+        [command, code, options @ ..] if command == "join" => {
+            let request_control = match options {
+                [] => false,
+                [option] if option == "--request-control" => true,
+                _ => return Err("Usage: rustshare join <CODE> [--request-control]"),
+            };
             let code = code
                 .to_str()
                 .and_then(|code| code.parse().ok())
-                .ok_or("Use the numeric code printed by 'rustshare host' (1–65535).")?;
-            Ok(Command::Join { code })
+                .ok_or("Use the numeric join code printed by 'rustshare host' (1–65535).")?;
+            Ok(Command::Join {
+                code,
+                request_control,
+            })
         }
         [command] if command == "join" => Err("Missing invite code. Usage: rustshare join <CODE>"),
-        [command, ..] if command == "join" => {
-            Err("Expected one invite code. Usage: rustshare join <CODE>")
+        [command, code] if (command == "approve" || command == "revoke") && is_help(code) => {
+            Ok(Command::Help(
+                "Usage: rustshare <approve|revoke> <CONTROL_CODE>\nUse the private code from the host window at a separate local prompt.",
+            ))
+        }
+        [command, code] if command == "approve" || command == "revoke" => {
+            let code = code
+                .to_str()
+                .and_then(host_command::Code::parse)
+                .ok_or("Use the full private host control code, including the hyphen.")?;
+            let action = if command == "approve" {
+                host_command::Action::Approve
+            } else {
+                host_command::Action::Revoke
+            };
+            Ok(Command::HostControl { code, action })
+        }
+        [command, ..] if command == "approve" || command == "revoke" => {
+            Err("Usage: rustshare <approve|revoke> <CONTROL_CODE>")
         }
         [command, ..] if command == "host" => Err("Unexpected argument. Usage: rustshare host"),
-        [] => Err("Missing command. Choose 'host' or 'join'."),
-        _ => Err("Unrecognized command. Choose 'host' or 'join'."),
+        [] => Err("Missing command."),
+        _ => Err("Unrecognized command."),
     }
 }
 
@@ -96,7 +132,14 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Command::Host => ("host a local session", local::host()),
-        Command::Join { code } => ("watch the local shell", local::join(code.get())),
+        Command::Join {
+            code,
+            request_control,
+        } => (
+            "watch the local shell",
+            local::join(code.get(), request_control),
+        ),
+        Command::HostControl { code, action } => ("change guest control", code.send(action)),
     };
 
     match result {

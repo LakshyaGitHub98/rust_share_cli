@@ -21,8 +21,11 @@ pub fn host() -> io::Result<()> {
     use std::net::TcpListener;
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let control_server = crate::host_command::Server::bind()?;
+    let host_code = control_server.code()?;
     let code = listener.local_addr()?.port();
     println!("Local join code: {code}");
+    println!("Private host control code (do not share): {host_code}");
     println!("Waiting for a viewer before opening Command Prompt. Press Ctrl+C to cancel.");
     io::stdout().flush()?;
 
@@ -36,7 +39,7 @@ pub fn host() -> io::Result<()> {
     );
     println!("Type 'exit' in the shared shell to finish.");
     io::stdout().flush()?;
-    crate::windows::run_shell(viewer)
+    crate::windows::run_shell(viewer, control_server, host_code)
 }
 
 #[cfg(not(windows))]
@@ -47,7 +50,7 @@ pub fn host() -> io::Result<()> {
     ))
 }
 
-pub fn join(port: u16) -> io::Result<()> {
+pub fn join(port: u16, request_control: bool) -> io::Result<()> {
     let mut stream =
         TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), SOCKET_TIMEOUT)?;
     stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
@@ -69,6 +72,9 @@ pub fn join(port: u16) -> io::Result<()> {
     let _input_mode = crate::windows::ConsoleMode::input()?;
 
     eprintln!("[RustShare] Read-only. Type ~g to request control or ~. to leave, without Enter.");
+    if request_control {
+        request(&mut stream)?;
+    }
     let keys = Arc::new(GuestKeys::default());
     let sender = Arc::clone(&keys);
     let mut input_stream = stream.try_clone()?;
@@ -120,10 +126,7 @@ impl GuestKeys {
                 Event::Input(bytes) => self.send_input(stream, bytes)?,
                 Event::Shortcut(Action::RequestOrApprove) => {
                     if self.grant.load(Ordering::Acquire) == 0 {
-                        protocol::send(stream, protocol::REQUEST, &[])?;
-                        eprintln!(
-                            "\r\n[RustShare] Control requested. Wait for the host to approve."
-                        );
+                        request(stream)?;
                     }
                 }
                 Event::Shortcut(Action::Leave) => {
@@ -147,6 +150,12 @@ impl GuestKeys {
         payload[8..8 + bytes.len()].copy_from_slice(bytes);
         protocol::send(stream, protocol::INPUT, &payload[..8 + bytes.len()])
     }
+}
+
+fn request(stream: &mut TcpStream) -> io::Result<()> {
+    protocol::send(stream, protocol::REQUEST, &[])?;
+    eprintln!("\r\n[RustShare] Control requested. Wait for the host to approve.");
+    Ok(())
 }
 
 #[cfg(windows)]
