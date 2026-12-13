@@ -2,6 +2,8 @@ use std::io::{self, Read};
 
 use crate::protocol::MAX_INPUT;
 
+const CSI: &[u8; 2] = b"\x1b[";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     RequestOrApprove,
@@ -51,21 +53,45 @@ pub(crate) fn listen(
     bindings: &[Binding],
     mut on_event: impl FnMut(Event<'_>) -> io::Result<()>,
 ) -> io::Result<()> {
-    // Reserve a byte for a tilde held back at the end of the previous read.
-    let mut buffer = [0; MAX_INPUT - 1];
+    // Reserve room for a tilde and a partial focus sequence from a prior read.
+    let mut buffer = [0; MAX_INPUT - 1 - CSI.len()];
+    let mut keys = Vec::with_capacity(MAX_INPUT);
     let mut text = Vec::with_capacity(MAX_INPUT);
     let mut line_start = true;
     let mut pending_tilde = false;
+    let mut focus_prefix = 0;
 
     loop {
         let count = keyboard.read(&mut buffer)?;
         if count == 0 {
             if pending_tilde {
-                on_event(Event::Input(b"~"))?;
+                text.push(b'~');
+            }
+            text.extend_from_slice(&CSI[..focus_prefix]);
+            if !text.is_empty() {
+                on_event(Event::Input(&text))?;
             }
             return Ok(());
         }
+
+        // A terminal may report focus changes when the user switches windows.
+        // Those events are local UI state and do not move the shell input cursor.
+        keys.clear();
         for &key in &buffer[..count] {
+            if focus_prefix == CSI.len() && matches!(key, b'I' | b'O') {
+                focus_prefix = 0;
+            } else if CSI.get(focus_prefix) == Some(&key) {
+                focus_prefix += 1;
+            } else {
+                keys.extend_from_slice(&CSI[..focus_prefix]);
+                focus_prefix = usize::from(key == CSI[0]);
+                if focus_prefix == 0 {
+                    keys.push(key);
+                }
+            }
+        }
+
+        for &key in &keys {
             let mut action = bindings.iter().find(|binding| binding.control == key);
             if pending_tilde {
                 pending_tilde = false;
@@ -131,7 +157,7 @@ mod tests {
 
     #[test]
     fn preserves_non_shortcut_shell_input() -> io::Result<()> {
-        let keyboard = &b"echo ~g\r~~g\r~name\r~"[..];
+        let keyboard = &b"echo ~g\r~~g\r~name\x1b[D\r~\x1b["[..];
         let mut output = Vec::new();
         listen(keyboard, &GUEST, |event| {
             let Event::Input(bytes) = event else {
@@ -140,7 +166,21 @@ mod tests {
             output.extend_from_slice(bytes);
             Ok(())
         })?;
-        assert_eq!(output, b"echo ~g\r~g\r~name\r~");
+        assert_eq!(output, b"echo ~g\r~g\r~name\x1b[D\r~\x1b[");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn focus_changes_do_not_break_the_revoke_shortcut() -> io::Result<()> {
+        let keyboard = (&b"\x1b"[..]).chain(&b"[I~\x1b["[..]).chain(&b"Or"[..]);
+        let mut revokes = 0;
+        listen(keyboard, &HOST, |event| {
+            assert!(matches!(event, Event::Shortcut(Action::Revoke)));
+            revokes += 1;
+            Ok(())
+        })?;
+        assert_eq!(revokes, 1);
         Ok(())
     }
 }
