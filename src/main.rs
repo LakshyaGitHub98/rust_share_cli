@@ -27,6 +27,7 @@ Use terminals on the same computer.";
 
 const HOST_HELP: &str = "\
 Wait for one local viewer, then open a new Windows Command Prompt.
+If the guest requests control while joining, type y and press Enter to allow it.
 From a separate local prompt, use 'rustshare approve CONTROL_CODE' or
 'rustshare revoke CONTROL_CODE'. Keep the host control code private.
 Inside the host window, ~g approves and ~r revokes at a fresh prompt.
@@ -37,7 +38,7 @@ Options:
   -h, --help  Print help";
 
 const JOIN_HELP: &str = "\
-Use --request-control to ask the host as soon as you join.
+Use --request-control to show a yes/no approval prompt to the host before the shell opens.
 Inside the viewer, type ~g to request or ~. to leave, without Enter.
 Use the numeric code printed by 'rustshare host'.
 

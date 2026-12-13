@@ -76,11 +76,12 @@ pub fn run_shell(
     viewer: TcpStream,
     control_server: host_command::Server,
     host_code: String,
+    decision: Option<host_command::Action>,
 ) -> io::Result<()> {
     let _output_mode = ConsoleMode::output()?;
     let _input_mode = ConsoleMode::input()?;
     let viewer_reader = viewer.try_clone()?;
-    let (control, input) = HostControl::new(viewer, host_code);
+    let (control, input) = HostControl::new(viewer, host_code, decision.is_some());
     let (pty_input, host_input) = pipe()?;
     let (host_output, pty_output) = pipe()?;
     let console = PseudoConsole::new(&pty_input, &pty_output)?;
@@ -105,6 +106,9 @@ pub fn run_shell(
     // The input reader may be blocked on a keystroke when the shell exits.
     // Leave it detached so it cannot delay process exit or mode restoration.
     let session = (|| {
+        if let Some(action) = decision {
+            control.apply(action)?;
+        }
         let command_control = Arc::downgrade(&control);
         thread::Builder::new()
             .name("host-commands".into())

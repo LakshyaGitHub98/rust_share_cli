@@ -37,10 +37,18 @@ pub(crate) struct HostControl {
 }
 
 impl HostControl {
-    pub(crate) fn new(viewer: TcpStream, host_code: String) -> (Arc<Self>, Receiver<ShellInput>) {
+    pub(crate) fn new(
+        viewer: TcpStream,
+        host_code: String,
+        requested: bool,
+    ) -> (Arc<Self>, Receiver<ShellInput>) {
         let (input, receiver) = mpsc::sync_channel(32);
         let control = Self {
-            access: Mutex::new(Access::ReadOnly),
+            access: Mutex::new(if requested {
+                Access::Requested
+            } else {
+                Access::ReadOnly
+            }),
             control_changes: Mutex::new(()),
             host_code,
             viewer: Mutex::new(viewer),

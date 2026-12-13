@@ -28,7 +28,7 @@ pub fn host() -> io::Result<()> {
     println!("Private host control code (do not share): {host_code}");
     println!("Waiting for a viewer before opening Command Prompt. Press Ctrl+C to cancel.");
     println!(
-        "On this computer, use 'rustshare join {code} --request-control' in another terminal."
+        "In the other terminal in this project, run: cargo run -- join {code} --request-control"
     );
     io::stdout().flush()?;
 
@@ -37,12 +37,38 @@ pub fn host() -> io::Result<()> {
     viewer.set_write_timeout(Some(Duration::from_secs(1)))?;
     viewer.set_nodelay(true)?;
     viewer.write_all(protocol::HEADER)?;
+    viewer.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+    let mut payload = Vec::new();
+    let first_frame = protocol::receive(&mut viewer, &mut payload)?;
+    viewer.set_read_timeout(None)?;
+    let decision = match (first_frame, payload.as_slice()) {
+        (Some(protocol::JOIN), [0]) => None,
+        (Some(protocol::JOIN), [1]) => Some(prompt_for_control()?),
+        _ => return Err(protocol::invalid_frame()),
+    };
+
     println!(
-        "Guest is read-only. At a fresh prompt, type ~g to approve or ~r to revoke, without Enter."
+        "At a fresh prompt, type ~r without Enter to revoke control. Ctrl+R also works if your terminal forwards it."
     );
     println!("Type 'exit' in the shared shell to finish.");
     io::stdout().flush()?;
-    crate::windows::run_shell(viewer, control_server, host_code)
+    crate::windows::run_shell(viewer, control_server, host_code, decision)
+}
+
+#[cfg(windows)]
+fn prompt_for_control() -> io::Result<crate::host_command::Action> {
+    use crate::host_command::Action;
+
+    print!("Guest requests keyboard control. Allow? [y/N] ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    let answer = answer.trim();
+    if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
+        Ok(Action::Approve)
+    } else {
+        Ok(Action::Revoke)
+    }
 }
 
 #[cfg(not(windows))]
@@ -77,15 +103,19 @@ pub fn join(port: u16, request_control: bool) -> io::Result<()> {
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
     stream.set_nodelay(true)?;
+    protocol::send(&mut stream, protocol::JOIN, &[u8::from(request_control)])?;
 
     #[cfg(windows)]
     let _output_mode = crate::windows::ConsoleMode::output()?;
     #[cfg(windows)]
     let _input_mode = crate::windows::ConsoleMode::input()?;
 
-    eprintln!("[RustShare] Read-only. Type ~g to request control or ~. to leave, without Enter.");
     if request_control {
-        request(&mut stream)?;
+        eprintln!("[RustShare] Request sent. Wait for the host to answer the approval prompt.");
+    } else {
+        eprintln!(
+            "[RustShare] Read-only. Type ~g to request control or ~. to leave, without Enter."
+        );
     }
     let keys = Arc::new(GuestKeys::default());
     let sender = Arc::clone(&keys);

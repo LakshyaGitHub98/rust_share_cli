@@ -2,7 +2,7 @@
 
 use std::io::{self, Read, Write};
 
-pub(crate) const HEADER: &[u8; 16] = b"rustshare-ctrl3\n";
+pub(crate) const HEADER: &[u8; 16] = b"rustshare-ctrl4\n";
 pub(crate) const MAX_PAYLOAD: usize = 8192;
 pub(crate) const MAX_INPUT: usize = 256;
 
@@ -11,6 +11,7 @@ pub(crate) const GRANTED: u8 = 2;
 pub(crate) const REVOKED: u8 = 3;
 pub(crate) const REQUEST: u8 = 4;
 pub(crate) const INPUT: u8 = 5;
+pub(crate) const JOIN: u8 = 6;
 
 pub(crate) fn send(writer: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<()> {
     if payload.len() > MAX_PAYLOAD {
