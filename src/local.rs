@@ -1,6 +1,11 @@
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, Shutdown, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
     time::Duration,
 };
 
@@ -20,9 +25,11 @@ pub fn host() -> io::Result<()> {
 
     let (mut viewer, _) = listener.accept()?;
     drop(listener);
-    viewer.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+    viewer.set_write_timeout(Some(Duration::from_secs(1)))?;
+    viewer.set_nodelay(true)?;
     viewer.write_all(protocol::HEADER)?;
-    println!("Viewer connected. Type 'exit' in the shared shell to finish.");
+    println!("Guest is read-only. Ctrl+G approves a request. Ctrl+R revokes control.");
+    println!("Type 'exit' in the shared shell to finish.");
     io::stdout().flush()?;
     crate::windows::run_shell(viewer)
 }
@@ -38,36 +45,116 @@ pub fn host() -> io::Result<()> {
 pub fn join(port: u16) -> io::Result<()> {
     let mut stream =
         TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), SOCKET_TIMEOUT)?;
-    stream.shutdown(Shutdown::Write)?;
     stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     let mut header = [0; protocol::HEADER.len()];
     stream.read_exact(&mut header)?;
     if &header != protocol::HEADER {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "That port is not a RustShare session.",
+            "This port does not offer a compatible RustShare session.",
         ));
     }
     stream.set_read_timeout(None)?;
+    stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+    stream.set_nodelay(true)?;
 
     #[cfg(windows)]
     let _output_mode = crate::windows::ConsoleMode::output()?;
+    #[cfg(windows)]
+    let _input_mode = crate::windows::ConsoleMode::input()?;
 
-    eprintln!("Connected in read-only mode. Press Ctrl+C to leave.");
+    eprintln!("[RustShare] Read-only. Ctrl+G requests control. Ctrl+] leaves.");
+    let keys = Arc::new(GuestKeys::default());
+    let sender = Arc::clone(&keys);
+    let mut input_stream = stream.try_clone()?;
+    // The keyboard reader can stay blocked when the host closes the session.
+    thread::Builder::new()
+        .name("guest-input".into())
+        .spawn(move || {
+            if let Err(error) = sender.forward(&mut input_stream, io::stdin().lock()) {
+                eprintln!("\r\n[RustShare] Could not send guest input. {error}");
+                let _ = input_stream.shutdown(Shutdown::Both);
+            }
+        })?;
+
     let mut output = TerminalOutput::default();
     let mut payload = Vec::new();
-    while let Some(kind) = protocol::receive(&mut stream, &mut payload)? {
-        if kind != protocol::OUTPUT {
-            return Err(protocol::invalid_frame());
+    loop {
+        match protocol::receive(&mut stream, &mut payload) {
+            Ok(Some(protocol::OUTPUT)) => output.write(&payload)?,
+            Ok(Some(protocol::GRANTED)) => {
+                keys.grant
+                    .store(protocol::grant_id(&payload)?, Ordering::Release);
+                eprintln!("\r\n[RustShare] Host approved. You can type into the shared shell.");
+            }
+            Ok(Some(protocol::REVOKED)) if payload.is_empty() => {
+                keys.grant.store(0, Ordering::Release);
+                eprintln!("\r\n[RustShare] Read-only. Ctrl+G requests control again.");
+            }
+            Ok(Some(_)) => return Err(protocol::invalid_frame()),
+            Ok(None) => break,
+            Err(_) if keys.leaving.load(Ordering::Acquire) => break,
+            Err(error) => return Err(error),
         }
-        output.write(&payload)?;
     }
     output.finish()
 }
 
+#[derive(Default)]
+struct GuestKeys {
+    grant: AtomicU64,
+    leaving: AtomicBool,
+}
+
+impl GuestKeys {
+    fn forward(&self, stream: &mut TcpStream, mut keyboard: impl Read) -> io::Result<()> {
+        let mut buffer = [0; protocol::MAX_INPUT];
+        loop {
+            let count = keyboard.read(&mut buffer)?;
+            if count == 0 {
+                return Ok(());
+            }
+            for part in buffer[..count]
+                .split_inclusive(|key| matches!(*key, protocol::REQUEST_KEY | protocol::LEAVE_KEY))
+            {
+                let (&key, text) = part.split_last().expect("keyboard segments are nonempty");
+                match key {
+                    protocol::REQUEST_KEY => {
+                        self.send_input(stream, text)?;
+                        if self.grant.load(Ordering::Acquire) == 0 {
+                            protocol::send(stream, protocol::REQUEST, &[])?;
+                            eprintln!(
+                                "\r\n[RustShare] Control requested. Wait for the host to approve."
+                            );
+                        }
+                    }
+                    protocol::LEAVE_KEY => {
+                        self.leaving.store(true, Ordering::Release);
+                        return stream.shutdown(Shutdown::Both);
+                    }
+                    _ => self.send_input(stream, part)?,
+                }
+            }
+        }
+    }
+
+    fn send_input(&self, stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
+        let grant = self.grant.load(Ordering::Acquire);
+        if grant == 0 || bytes.is_empty() {
+            return Ok(());
+        }
+        let mut payload = [0; 8 + protocol::MAX_INPUT];
+        payload[..8].copy_from_slice(&grant.to_be_bytes());
+        payload[8..8 + bytes.len()].copy_from_slice(bytes);
+        protocol::send(stream, protocol::INPUT, &payload[..8 + bytes.len()])
+    }
+}
+
 #[cfg(windows)]
-pub(crate) fn stream_output(mut source: impl Read, viewer: TcpStream) -> io::Result<()> {
-    let mut viewer = Some(viewer);
+pub(crate) fn stream_output(
+    mut source: impl Read,
+    control: &crate::control::HostControl,
+) -> io::Result<()> {
     let mut output = TerminalOutput::default();
     let mut display = Ok(());
     let mut buffer = [0; protocol::MAX_PAYLOAD];
@@ -78,13 +165,8 @@ pub(crate) fn stream_output(mut source: impl Read, viewer: TcpStream) -> io::Res
             return display.and_then(|()| output.finish());
         }
         let bytes = &buffer[..count];
-
         // A disconnected or stalled viewer must not stop the host shell.
-        if let Some(socket) = &mut viewer
-            && protocol::send(socket, protocol::OUTPUT, bytes).is_err()
-        {
-            viewer = None;
-        }
+        control.send(protocol::OUTPUT, bytes);
         if display.is_ok() {
             display = output.write(bytes);
         }

@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod control;
 mod local;
 mod protocol;
 #[cfg(windows)]
@@ -21,6 +23,7 @@ Use two terminal windows on the same computer.";
 
 const HOST_HELP: &str = "\
 Wait for one local viewer, then open a new Windows Command Prompt.
+Press Ctrl+G to approve a control request. Press Ctrl+R to revoke or deny it.
 
 Usage: rustshare host
 
@@ -28,7 +31,7 @@ Options:
   -h, --help  Print help";
 
 const JOIN_HELP: &str = "\
-Watch live shell output. Only the host can type into the shell.
+Watch live shell output. Press Ctrl+G to request control or Ctrl+] to leave.
 Use the numeric code printed by 'rustshare host'.
 
 Usage: rustshare join <CODE>

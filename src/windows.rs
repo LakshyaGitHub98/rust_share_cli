@@ -8,9 +8,14 @@ use std::{
     net::TcpStream,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
     ptr::{null, null_mut},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
 };
+
+use crate::control::HostControl;
 
 const STD_INPUT_HANDLE: u32 = (-10_i32) as u32;
 const STD_OUTPUT_HANDLE: u32 = (-11_i32) as u32;
@@ -25,13 +30,47 @@ const INFINITE: u32 = u32::MAX;
 const WAIT_OBJECT_0: u32 = 0;
 const CTRL_C_EVENT: u32 = 0;
 const CTRL_BREAK_EVENT: u32 = 1;
+const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
 
 static ORIGINAL_OUTPUT_MODE: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn new_grant_id() -> io::Result<u64> {
+    let mut bytes = [0; size_of::<u64>()];
+    loop {
+        // SAFETY: The system RNG accepts a null algorithm handle when this
+        // flag is set. The buffer is writable for the supplied length.
+        let status = unsafe {
+            BCryptGenRandom(
+                null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status < 0 {
+            return Err(io::Error::other(format!(
+                "Windows RNG failed (NTSTATUS {:#010x}).",
+                status as u32
+            )));
+        }
+        let grant = u64::from_ne_bytes(bytes);
+        if grant != 0 {
+            return Ok(grant);
+        }
+    }
+}
+
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(algorithm: RawHandle, buffer: *mut u8, length: u32, flags: u32) -> i32;
+}
 
 pub fn run_shell(viewer: TcpStream) -> io::Result<()> {
     let _output_mode = ConsoleMode::output()?;
     let _input_mode = ConsoleMode::input()?;
-    let (pty_input, mut host_input) = pipe()?;
+    let viewer_reader = viewer.try_clone()?;
+    let (control, input) = HostControl::new(viewer);
+    let (pty_input, host_input) = pipe()?;
     let (host_output, pty_output) = pipe()?;
     let console = PseudoConsole::new(&pty_input, &pty_output)?;
 
@@ -47,24 +86,37 @@ pub fn run_shell(viewer: TcpStream) -> io::Result<()> {
         }
     };
 
+    let output_control = Arc::clone(&control);
     let output = thread::Builder::new()
         .name("shell-output".into())
-        .spawn(move || crate::local::stream_output(host_output, viewer))?;
+        .spawn(move || crate::local::stream_output(host_output, &output_control))?;
 
     // The input reader may be blocked on a keystroke when the shell exits.
     // Leave it detached so it cannot delay process exit or mode restoration.
-    let session = thread::Builder::new()
-        .name("host-input".into())
-        .spawn(move || io::copy(&mut io::stdin().lock(), &mut host_input))
-        .and_then(|_| wait_for_exit(&shell));
+    let session = (|| {
+        let shell_control = Arc::downgrade(&control);
+        thread::Builder::new()
+            .name("shell-input".into())
+            .spawn(move || HostControl::write_shell(shell_control, input, host_input))?;
+        let guest_control = Arc::clone(&control);
+        thread::Builder::new()
+            .name("guest-connection".into())
+            .spawn(move || guest_control.relay_guest(viewer_reader))?;
+        let keyboard_control = Arc::clone(&control);
+        thread::Builder::new()
+            .name("host-keyboard".into())
+            .spawn(move || keyboard_control.relay_host(io::stdin().lock()))?;
+        wait_for_exit(&shell)
+    })();
 
     // Close while the output thread is still draining the pipe. Older Windows
     // versions can block in ClosePseudoConsole until that output is drained.
     drop(console);
     let output = output
         .join()
-        .map_err(|_| io::Error::other("Shell output thread stopped unexpectedly."))?;
-    session.and(output)
+        .map_err(|_| io::Error::other("Shell output thread stopped unexpectedly."));
+    control.disconnect();
+    session.and(output?)
 }
 
 fn pipe() -> io::Result<(File, File)> {
@@ -117,7 +169,7 @@ impl ConsoleMode {
         Ok(Some(console))
     }
 
-    fn input() -> io::Result<Option<Self>> {
+    pub(crate) fn input() -> io::Result<Option<Self>> {
         io::stdin()
             .is_terminal()
             .then(|| {
