@@ -19,25 +19,30 @@ RustShare is a command-line tool for sharing terminal sessions.
 Usage: rustshare <COMMAND>
 
 Commands:
-  host        Open a shared Windows shell for one local viewer
-  join CODE   Watch the shell using the code printed by host
-  relay       Run a TLS relay for internet sessions
+  host        Open a shared Windows shell locally or through a relay
+  join CODE   Watch the shell using a local code or internet invite
+  relay       Run an internet relay with a TLS certificate
   approve     Approve using the private host control code
   revoke      Revoke using the private host control code
 
 Options:
   -h, --help  Print help
 
-Use terminals on the same computer.";
+Use 'rustshare host --help' or 'rustshare relay --help' for internet setup.";
 
 const HOST_HELP: &str = "\
-Wait for one local viewer, then open a new Windows Command Prompt.
+Wait for one viewer, then open a new Windows Command Prompt.
 If the guest requests control while joining, type y and press Enter to allow it.
 From a separate local prompt, use 'rustshare approve CONTROL_CODE' or
 'rustshare revoke CONTROL_CODE'. Keep the host control code private.
 Inside the host window, ~g approves and ~r revokes at a fresh prompt.
 
-Usage: rustshare host
+Usage: rustshare host [--relay HOST:PORT [--pin CERT_SHA256]]
+
+Without --relay the viewer must be on this computer. With --relay, copy the
+one-use invite for the guest. Use --pin only with a fingerprint received from
+the relay operator through a trusted channel. Otherwise Windows verifies the
+relay certificate using its trusted roots and the relay hostname.
 
 Options:
   -h, --help  Print help";
@@ -45,7 +50,7 @@ Options:
 const JOIN_HELP: &str = "\
 Use --request-control to show a yes/no approval prompt to the host before the shell opens.
 Inside the viewer, type ~g to request or ~. to leave, without Enter.
-Use the numeric code printed by 'rustshare host'.
+Use the numeric local code or the full RS1 internet invite from the host.
 
 Usage: rustshare join <CODE> [--request-control]
 
@@ -66,12 +71,19 @@ Options:
   -h, --help  Print help";
 
 enum Command {
+    Host,
+    #[cfg(windows)]
+    RelayHost(relay::Endpoint),
+    #[cfg(windows)]
+    RelayJoin {
+        invite: relay::Invite,
+        request_control: bool,
+    },
     #[cfg(windows)]
     Relay {
         bind: std::net::SocketAddr,
         pfx: OsString,
     },
-    Host,
     Join {
         code: NonZeroU16,
         request_control: bool,
@@ -102,6 +114,20 @@ fn parse_command(arguments: &[OsString]) -> Result<Command, &'static str> {
             Ok(Command::Help(RELAY_HELP))
         }
         #[cfg(windows)]
+        [command, flag, address, options @ ..] if command == "host" && flag == "--relay" => {
+            let pin = match options {
+                [] => None,
+                [flag, pin] if flag == "--pin" => Some(
+                    pin.to_str()
+                        .ok_or("The certificate pin must be hexadecimal.")?,
+                ),
+                _ => return Err("Usage: rustshare host --relay HOST:PORT [--pin CERT_SHA256]"),
+            };
+            let endpoint = address.to_str().and_then(|address| relay::Endpoint::parse(address, pin))
+                .ok_or("Use a relay hostname or IPv4 address with a port. If supplied, the SHA-256 pin must be 64 hex digits.")?;
+            Ok(Command::RelayHost(endpoint))
+        }
+        #[cfg(windows)]
         [command, bind, pfx] if command == "relay" => {
             let bind = bind
                 .to_str()
@@ -124,8 +150,18 @@ fn parse_command(arguments: &[OsString]) -> Result<Command, &'static str> {
             };
             let code = code
                 .to_str()
-                .and_then(|code| code.parse().ok())
-                .ok_or("Use the numeric join code printed by 'rustshare host' (1–65535).")?;
+                .ok_or("Use the code printed by the host.")?
+                .trim();
+            #[cfg(windows)]
+            if code.starts_with("RS1~") {
+                let invite = relay::Invite::parse(code)
+                    .ok_or("Copy the full internet invite code printed by the host.")?;
+                return Ok(Command::RelayJoin {
+                    invite,
+                    request_control,
+                });
+            }
+            let code = code.parse().map_err(|_| "Use the numeric local code or the full RS1 internet invite printed by the host.")?;
             Ok(Command::Join {
                 code,
                 request_control,
@@ -175,6 +211,16 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Command::Host => ("host a local session", local::host()),
+        #[cfg(windows)]
+        Command::RelayHost(endpoint) => ("host an internet session", relay::host(endpoint)),
+        #[cfg(windows)]
+        Command::RelayJoin {
+            invite,
+            request_control,
+        } => (
+            "join the internet session",
+            relay::join(&invite, request_control),
+        ),
         #[cfg(windows)]
         Command::Relay { bind, pfx } => ("run the TLS relay", relay::serve(bind, &pfx)),
         Command::Join {

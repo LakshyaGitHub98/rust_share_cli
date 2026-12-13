@@ -6,6 +6,7 @@ use std::{
     fmt,
     io::{self, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    num::NonZeroU16,
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
@@ -13,6 +14,7 @@ use std::{
 
 use crate::windows_tls;
 
+const PREFIX: &str = "RS1~";
 const INVITE_TIMEOUT: Duration = Duration::from_secs(120);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INVITES: usize = 256;
@@ -27,6 +29,69 @@ const EXPIRED: u8 = 5;
 
 type Token = [u8; 16];
 
+pub(crate) struct Endpoint {
+    pub(crate) host: String,
+    pub(crate) port: NonZeroU16,
+    pub(crate) pin: Option<[u8; 32]>,
+}
+
+impl Endpoint {
+    pub(crate) fn parse(address: &str, pin: Option<&str>) -> Option<Self> {
+        let (host, port) = address.rsplit_once(':')?;
+        if host.len() > 253
+            || !host.split('.').all(|part| {
+                !part.is_empty()
+                    && part.len() <= 63
+                    && !part.starts_with('-')
+                    && !part.ends_with('-')
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+        {
+            return None;
+        }
+        let pin = match pin {
+            Some(value) => Some(unhex(value)?),
+            None => None,
+        };
+        Some(Self {
+            host: host.to_owned(),
+            port: port.parse().ok()?,
+            pin,
+        })
+    }
+}
+
+pub(crate) struct Invite {
+    endpoint: Endpoint,
+    token: Token,
+}
+
+impl Invite {
+    pub(crate) fn parse(code: &str) -> Option<Self> {
+        let mut pieces = code.trim().strip_prefix(PREFIX)?.split('~');
+        let address = pieces.next()?;
+        let token = unhex(pieces.next()?)?;
+        let endpoint = Endpoint::parse(address, pieces.next())?;
+        if pieces.next().is_some() {
+            return None;
+        }
+        Some(Self { endpoint, token })
+    }
+}
+
+impl fmt::Display for Invite {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Endpoint { host, port, pin } = &self.endpoint;
+        write!(output, "{PREFIX}{host}:{port}~{}", hex(&self.token))?;
+        if let Some(pin) = pin {
+            write!(output, "~{}", hex(pin))?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn hex(bytes: &[u8]) -> String {
     use fmt::Write;
     let mut result = String::with_capacity(bytes.len() * 2);
@@ -34,6 +99,77 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
         write!(result, "{byte:02x}").expect("writing to String cannot fail");
     }
     result
+}
+
+fn unhex<const N: usize>(value: &str) -> Option<[u8; N]> {
+    if value.len() != N * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0; N];
+    for (offset, output) in bytes.iter_mut().enumerate() {
+        *output = u8::from_str_radix(&value[offset * 2..offset * 2 + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+pub(crate) fn host(endpoint: Endpoint) -> io::Result<()> {
+    let invite = Invite {
+        endpoint,
+        token: random_token()?,
+    };
+    let (mut stream, _tls) = open(&invite, HOST)?;
+    expect_status(&mut stream, REGISTERED)?;
+
+    let control_server = crate::host_command::Server::bind()?;
+    let host_code = control_server.code()?;
+    println!("Invite code: {invite}");
+    println!("Share the invite code with one guest. It expires in 2 minutes.");
+    println!("Private host control code (do not share): {host_code}");
+    println!("Waiting for the guest. Press Ctrl+C to cancel.");
+    io::stdout().flush()?;
+
+    stream.set_read_timeout(Some(INVITE_TIMEOUT + IO_TIMEOUT))?;
+    expect_status(&mut stream, PAIRED)?;
+    crate::local::host_viewer(stream, control_server, host_code)
+}
+
+pub(crate) fn join(invite: &Invite, request_control: bool) -> io::Result<()> {
+    let (mut stream, _tls) = open(invite, GUEST)?;
+    expect_status(&mut stream, PAIRED)?;
+    crate::local::join_viewer(stream, request_control)
+}
+
+fn open(invite: &Invite, role: u8) -> io::Result<(TcpStream, windows_tls::Helper)> {
+    let (mut stream, tls) = windows_tls::connect(&invite.endpoint)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    let mut request = [0; 21];
+    request[..4].copy_from_slice(MAGIC);
+    request[4] = role;
+    request[5..].copy_from_slice(&invite.token);
+    stream.write_all(&request)?;
+    Ok((stream, tls))
+}
+
+fn expect_status(stream: &mut TcpStream, expected: u8) -> io::Result<()> {
+    let mut status = [0];
+    stream.read_exact(&mut status)?;
+    match status[0] {
+        value if value == expected => Ok(()),
+        UNAVAILABLE => Err(io::Error::other(
+            "This invite is invalid, expired, or already used. Ask the host for a fresh invite.",
+        )),
+        BUSY => Err(io::Error::other(
+            "The relay is busy. Try again in a moment.",
+        )),
+        EXPIRED => Err(io::Error::other(
+            "The invite expired. Start a new host session to generate another code.",
+        )),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid relay response.",
+        )),
+    }
 }
 
 fn random_token() -> io::Result<Token> {
@@ -215,4 +351,29 @@ fn bridge(mut host: TcpStream, mut guest: TcpStream) -> io::Result<()> {
         .join()
         .map_err(|_| io::Error::other("Relay transfer thread stopped."))?;
     result.and(reverse).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_invites_with_an_optional_certificate_pin() {
+        for pin in [None, Some([0xab; 32])] {
+            let original = Invite {
+                endpoint: Endpoint {
+                    host: "relay.example.com".into(),
+                    port: NonZeroU16::new(443).unwrap(),
+                    pin,
+                },
+                token: [0xcd; 16],
+            };
+            let encoded = original.to_string();
+            let parsed = Invite::parse(&encoded).unwrap();
+            assert_eq!(parsed.to_string(), encoded);
+            assert!(Invite::parse(&format!("{encoded}~extra")).is_none());
+        }
+        assert!(Endpoint::parse("https://relay.example.com:443", None).is_none());
+        assert!(Endpoint::parse("relay.example.com:0", None).is_none());
+    }
 }

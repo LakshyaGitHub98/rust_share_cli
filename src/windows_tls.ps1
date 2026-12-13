@@ -29,12 +29,44 @@ public static class RustShareTls
 
         int bridgePort = int.Parse(Setting("BRIDGE_PORT"));
         byte[] bridgeKey = FromHex(Setting("BRIDGE_KEY"));
-        Serve(bridgePort, bridgeKey);
+        if (Setting("MODE") == "relay")
+            Serve(bridgePort, bridgeKey);
+        else
+            Connect(bridgePort, bridgeKey);
     }
 
     private static string Setting(string key)
     {
         return Environment.GetEnvironmentVariable("RUSTSHARE_TLS_" + key);
+    }
+
+    private static void Connect(int bridgePort, byte[] bridgeKey)
+    {
+        string host = Setting("HOST");
+        int port = int.Parse(Setting("PORT"));
+        string pin = Setting("PIN");
+        RemoteCertificateValidationCallback validate = null;
+        if (!String.IsNullOrEmpty(pin))
+        {
+            byte[] expected = FromHex(pin);
+            validate = (sender, certificate, chain, errors) => ValidPin(certificate, expected);
+        }
+
+        using (var remote = new TcpClient())
+        {
+            IAsyncResult pending = remote.BeginConnect(host, port, null, null);
+            using (pending.AsyncWaitHandle)
+            {
+                if (!pending.AsyncWaitHandle.WaitOne(HandshakeTimeout))
+                    throw new IOException("Connection to the TLS relay timed out.");
+                remote.EndConnect(pending);
+            }
+            using (var secure = SecureStream(remote, validate))
+            {
+                secure.AuthenticateAsClient(host, null, SslProtocols.Tls12, validate == null);
+                Forward(secure, bridgePort, bridgeKey);
+            }
+        }
     }
 
     private static void Serve(int bridgePort, byte[] bridgeKey)
@@ -103,6 +135,22 @@ public static class RustShareTls
             secure.WriteTimeout = Timeout.Infinite;
             Task[] copies = { local.CopyToAsync(secure), secure.CopyToAsync(local) };
             copies[Task.WaitAny(copies)].GetAwaiter().GetResult();
+        }
+    }
+
+    private static bool ValidPin(X509Certificate certificate, byte[] expected)
+    {
+        if (certificate == null) return false;
+        using (var cert = new X509Certificate2(certificate))
+        using (var sha = SHA256.Create())
+        {
+            DateTime now = DateTime.UtcNow;
+            if (now < cert.NotBefore.ToUniversalTime() || now > cert.NotAfter.ToUniversalTime()) return false;
+            byte[] actual = sha.ComputeHash(cert.RawData);
+            int difference = actual.Length ^ expected.Length;
+            if (difference != 0) return false;
+            for (int i = 0; i < actual.Length; i++) difference |= actual[i] ^ expected[i];
+            return difference == 0;
         }
     }
 

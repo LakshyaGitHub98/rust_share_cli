@@ -2,16 +2,19 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    io,
-    net::SocketAddr,
+    io::{self, Read},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     os::windows::{ffi::OsStringExt, process::CommandExt},
     process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
-use crate::relay::hex;
+use crate::relay::{Endpoint, hex};
 
 const HELPER: &str = include_str!("windows_tls.ps1");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(crate) struct Helper(Child);
 
@@ -33,6 +36,52 @@ impl Drop for Helper {
     }
 }
 
+pub(crate) fn connect(endpoint: &Endpoint) -> io::Result<(TcpStream, Helper)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let mut key = [0; 16];
+    crate::windows::random_bytes(&mut key)?;
+
+    let mut command = bridge_command(listener.local_addr()?.port(), key)?;
+    command
+        .env("RUSTSHARE_TLS_MODE", "connect")
+        .env("RUSTSHARE_TLS_HOST", &endpoint.host)
+        .env("RUSTSHARE_TLS_PORT", endpoint.port.to_string())
+        .env(
+            "RUSTSHARE_TLS_PIN",
+            endpoint.pin.map_or_else(String::new, |pin| hex(&pin)),
+        )
+        .env_remove("RUSTSHARE_PFX_PASSWORD");
+    let mut helper = Helper(command.spawn()?);
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+
+    loop {
+        helper.check()?;
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+                let mut received = [0; 16];
+                if stream.read_exact(&mut received).is_ok() && received == key {
+                    stream.set_read_timeout(None)?;
+                    stream.set_nodelay(true)?;
+                    return Ok((stream, helper));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error),
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Timed out establishing TLS with the relay.",
+            ));
+        }
+    }
+}
+
 pub(crate) fn listen(
     bind: SocketAddr,
     pfx: &OsStr,
@@ -41,6 +90,7 @@ pub(crate) fn listen(
 ) -> io::Result<Helper> {
     let mut command = bridge_command(bridge_port, key)?;
     command
+        .env("RUSTSHARE_TLS_MODE", "relay")
         .env("RUSTSHARE_TLS_BIND", bind.ip().to_string())
         .env("RUSTSHARE_TLS_PORT", bind.port().to_string())
         .env("RUSTSHARE_TLS_PFX", pfx);
