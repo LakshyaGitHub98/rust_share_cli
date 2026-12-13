@@ -32,8 +32,17 @@ pub fn host() -> io::Result<()> {
     );
     io::stdout().flush()?;
 
-    let (mut viewer, _) = listener.accept()?;
+    let (viewer, _) = listener.accept()?;
     drop(listener);
+    host_viewer(viewer, control_server, host_code)
+}
+
+#[cfg(windows)]
+pub(crate) fn host_viewer(
+    mut viewer: TcpStream,
+    control_server: crate::host_command::Server,
+    host_code: String,
+) -> io::Result<()> {
     viewer.set_write_timeout(Some(Duration::from_secs(1)))?;
     viewer.set_nodelay(true)?;
     viewer.write_all(protocol::HEADER)?;
@@ -81,7 +90,7 @@ pub fn host() -> io::Result<()> {
 
 pub fn join(port: u16, request_control: bool) -> io::Result<()> {
     let address = (Ipv4Addr::LOCALHOST, port).into();
-    let mut stream = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT).map_err(|error| {
+    let stream = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT).map_err(|error| {
         if error.kind() == io::ErrorKind::ConnectionRefused {
             io::Error::new(
                 error.kind(),
@@ -91,6 +100,10 @@ pub fn join(port: u16, request_control: bool) -> io::Result<()> {
             error
         }
     })?;
+    join_viewer(stream, request_control)
+}
+
+pub(crate) fn join_viewer(mut stream: TcpStream, request_control: bool) -> io::Result<()> {
     stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     let mut header = [0; protocol::HEADER.len()];
     stream.read_exact(&mut header)?;
