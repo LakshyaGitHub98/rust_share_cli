@@ -27,6 +27,9 @@ pub fn host() -> io::Result<()> {
     println!("Local join code: {code}");
     println!("Private host control code (do not share): {host_code}");
     println!("Waiting for a viewer before opening Command Prompt. Press Ctrl+C to cancel.");
+    println!(
+        "On this computer, use 'rustshare join {code} --request-control' in another terminal."
+    );
     io::stdout().flush()?;
 
     let (mut viewer, _) = listener.accept()?;
@@ -51,8 +54,17 @@ pub fn host() -> io::Result<()> {
 }
 
 pub fn join(port: u16, request_control: bool) -> io::Result<()> {
-    let mut stream =
-        TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), SOCKET_TIMEOUT)?;
+    let address = (Ipv4Addr::LOCALHOST, port).into();
+    let mut stream = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT).map_err(|error| {
+        if error.kind() == io::ErrorKind::ConnectionRefused {
+            io::Error::new(
+                error.kind(),
+                format!("No host is accepting guests for join code {port}. Start a fresh 'rustshare host' on this computer, leave it waiting, and use its new Local join code. Each host session accepts one guest connection."),
+            )
+        } else {
+            error
+        }
+    })?;
     stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     let mut header = [0; protocol::HEADER.len()];
     stream.read_exact(&mut header)?;
