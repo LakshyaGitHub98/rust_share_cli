@@ -12,11 +12,6 @@ pub(crate) const REVOKED: u8 = 3;
 pub(crate) const REQUEST: u8 = 4;
 pub(crate) const INPUT: u8 = 5;
 
-pub(crate) const REQUEST_KEY: u8 = 0x07; // Ctrl+G
-#[cfg(windows)]
-pub(crate) const REVOKE_KEY: u8 = 0x12; // Ctrl+R
-pub(crate) const LEAVE_KEY: u8 = 0x1d; // Ctrl+]
-
 pub(crate) fn send(writer: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<()> {
     if payload.len() > MAX_PAYLOAD {
         return Err(invalid_frame());

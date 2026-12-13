@@ -9,7 +9,10 @@ use std::{
     },
 };
 
-use crate::protocol::{self, MAX_INPUT, REQUEST_KEY, REVOKE_KEY};
+use crate::{
+    keyboard::{self, Action, Event},
+    protocol::{self, MAX_INPUT},
+};
 
 #[derive(PartialEq, Eq)]
 enum Access {
@@ -68,29 +71,16 @@ impl HostControl {
         Ok(())
     }
 
-    pub(crate) fn relay_host(&self, mut keyboard: impl Read) -> io::Result<()> {
-        let mut buffer = [0; MAX_INPUT];
-        loop {
-            let count = keyboard.read(&mut buffer)?;
-            if count == 0 {
-                return Ok(());
+    pub(crate) fn relay_host(&self, input: impl Read) -> io::Result<()> {
+        keyboard::listen(input, &keyboard::HOST, |event| {
+            match event {
+                Event::Input(bytes) => self.enqueue(bytes, None)?,
+                Event::Shortcut(Action::RequestOrApprove) => self.approve(),
+                Event::Shortcut(Action::Revoke) => self.revoke(),
+                Event::Shortcut(Action::Leave) => unreachable!("Leave is a guest shortcut"),
             }
-            for part in
-                buffer[..count].split_inclusive(|key| matches!(*key, REQUEST_KEY | REVOKE_KEY))
-            {
-                let (&key, text) = part.split_last().expect("keyboard segments are nonempty");
-                if matches!(key, REQUEST_KEY | REVOKE_KEY) {
-                    self.enqueue(text, None)?;
-                    if key == REQUEST_KEY {
-                        self.approve();
-                    } else {
-                        self.revoke();
-                    }
-                } else {
-                    self.enqueue(part, None)?;
-                }
-            }
-        }
+            Ok(())
+        })
     }
 
     pub(crate) fn write_shell(
@@ -144,7 +134,7 @@ impl HostControl {
         }
         *access = Access::Requested;
         drop(access);
-        eprintln!("\r\n[RustShare] Guest requests control. Ctrl+G approves. Ctrl+R denies.");
+        eprintln!("\r\n[RustShare] Guest requests control. ~g approves. ~r denies.");
     }
 
     fn approve(&self) {
@@ -165,13 +155,15 @@ impl HostControl {
         *access = Access::Granted(grant);
         drop(access);
         if self.send(protocol::GRANTED, &grant.to_be_bytes()) {
-            eprintln!("\r\n[RustShare] Guest control approved. Ctrl+R takes it back.");
+            eprintln!("\r\n[RustShare] Guest control approved. ~r takes it back.");
         }
     }
 
     fn revoke(&self) {
         let mut access = self.access.lock().expect("permission lock");
         if !matches!(*access, Access::Requested | Access::Granted(_)) {
+            drop(access);
+            eprintln!("\r\n[RustShare] No guest control to revoke.");
             return;
         }
         // Close the input gate before notifying the guest, even if it has

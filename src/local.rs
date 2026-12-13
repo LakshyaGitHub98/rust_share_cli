@@ -9,7 +9,10 @@ use std::{
     time::Duration,
 };
 
-use crate::protocol;
+use crate::{
+    keyboard::{self, Action, Event},
+    protocol,
+};
 
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -28,7 +31,9 @@ pub fn host() -> io::Result<()> {
     viewer.set_write_timeout(Some(Duration::from_secs(1)))?;
     viewer.set_nodelay(true)?;
     viewer.write_all(protocol::HEADER)?;
-    println!("Guest is read-only. Ctrl+G approves a request. Ctrl+R revokes control.");
+    println!(
+        "Guest is read-only. At a fresh prompt, type ~g to approve or ~r to revoke, without Enter."
+    );
     println!("Type 'exit' in the shared shell to finish.");
     io::stdout().flush()?;
     crate::windows::run_shell(viewer)
@@ -63,7 +68,7 @@ pub fn join(port: u16) -> io::Result<()> {
     #[cfg(windows)]
     let _input_mode = crate::windows::ConsoleMode::input()?;
 
-    eprintln!("[RustShare] Read-only. Ctrl+G requests control. Ctrl+] leaves.");
+    eprintln!("[RustShare] Read-only. Type ~g to request control or ~. to leave, without Enter.");
     let keys = Arc::new(GuestKeys::default());
     let sender = Arc::clone(&keys);
     let mut input_stream = stream.try_clone()?;
@@ -89,7 +94,9 @@ pub fn join(port: u16) -> io::Result<()> {
             }
             Ok(Some(protocol::REVOKED)) if payload.is_empty() => {
                 keys.grant.store(0, Ordering::Release);
-                eprintln!("\r\n[RustShare] Read-only. Ctrl+G requests control again.");
+                eprintln!(
+                    "\r\n[RustShare] Read-only. Type ~g at a fresh prompt to request control again."
+                );
             }
             Ok(Some(_)) => return Err(protocol::invalid_frame()),
             Ok(None) => break,
@@ -107,35 +114,27 @@ struct GuestKeys {
 }
 
 impl GuestKeys {
-    fn forward(&self, stream: &mut TcpStream, mut keyboard: impl Read) -> io::Result<()> {
-        let mut buffer = [0; protocol::MAX_INPUT];
-        loop {
-            let count = keyboard.read(&mut buffer)?;
-            if count == 0 {
-                return Ok(());
-            }
-            for part in buffer[..count]
-                .split_inclusive(|key| matches!(*key, protocol::REQUEST_KEY | protocol::LEAVE_KEY))
-            {
-                let (&key, text) = part.split_last().expect("keyboard segments are nonempty");
-                match key {
-                    protocol::REQUEST_KEY => {
-                        self.send_input(stream, text)?;
-                        if self.grant.load(Ordering::Acquire) == 0 {
-                            protocol::send(stream, protocol::REQUEST, &[])?;
-                            eprintln!(
-                                "\r\n[RustShare] Control requested. Wait for the host to approve."
-                            );
-                        }
+    fn forward(&self, stream: &mut TcpStream, input: impl Read) -> io::Result<()> {
+        keyboard::listen(input, &keyboard::GUEST, |event| {
+            match event {
+                Event::Input(bytes) => self.send_input(stream, bytes)?,
+                Event::Shortcut(Action::RequestOrApprove) => {
+                    if self.grant.load(Ordering::Acquire) == 0 {
+                        protocol::send(stream, protocol::REQUEST, &[])?;
+                        eprintln!(
+                            "\r\n[RustShare] Control requested. Wait for the host to approve."
+                        );
                     }
-                    protocol::LEAVE_KEY => {
-                        self.leaving.store(true, Ordering::Release);
-                        return stream.shutdown(Shutdown::Both);
-                    }
-                    _ => self.send_input(stream, part)?,
                 }
+                Event::Shortcut(Action::Leave) => {
+                    self.leaving.store(true, Ordering::Release);
+                    stream.shutdown(Shutdown::Both)?;
+                }
+                #[cfg(windows)]
+                Event::Shortcut(Action::Revoke) => unreachable!("Revoke is a host shortcut"),
             }
-        }
+            Ok(())
+        })
     }
 
     fn send_input(&self, stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
