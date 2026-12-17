@@ -71,9 +71,7 @@ public static class RustShareTls
 
     private static void Serve(int bridgePort, byte[] bridgeKey)
     {
-        string password = Environment.GetEnvironmentVariable("RUSTSHARE_PFX_PASSWORD");
-        // Windows Schannel needs an OS-backed key for SslStream server credentials.
-        using (var certificate = new X509Certificate2(Setting("PFX"), password, X509KeyStorageFlags.UserKeySet))
+        using (var certificate = LoadRelayCertificate())
         using (var slots = new SemaphoreSlim(64))
         {
             if (!certificate.HasPrivateKey)
@@ -108,6 +106,30 @@ public static class RustShareTls
                     catch (SocketException) { }
                     finally { slots.Release(); }
                 });
+            }
+        }
+    }
+
+    private static X509Certificate2 LoadRelayCertificate()
+    {
+        string path = Setting("PFX");
+        // Schannel needs an OS-backed private key. The key is not installed as a trusted root.
+        const X509KeyStorageFlags storage = X509KeyStorageFlags.UserKeySet;
+        if (!String.IsNullOrEmpty(path))
+            return new X509Certificate2(path, Environment.GetEnvironmentVariable("RUSTSHARE_PFX_PASSWORD"), storage);
+
+        using (var key = new RSACng(2048))
+        {
+            var request = new CertificateRequest("CN=RustShare Relay", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            request.CertificateExtensions.Add(new X509KeyUsageExtension(
+                X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, true));
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            using (var generated = request.CreateSelfSigned(now.AddMinutes(-5), now.AddDays(30)))
+            {
+                string password = Guid.NewGuid().ToString("N");
+                byte[] pfx = generated.Export(X509ContentType.Pfx, password);
+                try { return new X509Certificate2(pfx, password, storage); }
+                finally { Array.Clear(pfx, 0, pfx.Length); }
             }
         }
     }

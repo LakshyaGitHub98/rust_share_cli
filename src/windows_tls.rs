@@ -84,7 +84,7 @@ pub(crate) fn connect(endpoint: &Endpoint) -> io::Result<(TcpStream, Helper)> {
 
 pub(crate) fn listen(
     bind: SocketAddr,
-    pfx: &OsStr,
+    pfx: Option<&OsStr>,
     bridge_port: u16,
     key: [u8; 16],
 ) -> io::Result<Helper> {
@@ -92,8 +92,13 @@ pub(crate) fn listen(
     command
         .env("RUSTSHARE_TLS_MODE", "relay")
         .env("RUSTSHARE_TLS_BIND", bind.ip().to_string())
-        .env("RUSTSHARE_TLS_PORT", bind.port().to_string())
-        .env("RUSTSHARE_TLS_PFX", pfx);
+        .env("RUSTSHARE_TLS_PORT", bind.port().to_string());
+    if let Some(pfx) = pfx {
+        command.env("RUSTSHARE_TLS_PFX", pfx);
+    } else {
+        command.env_remove("RUSTSHARE_TLS_PFX");
+        command.env_remove("RUSTSHARE_PFX_PASSWORD");
+    }
     Ok(Helper(command.spawn()?))
 }
 

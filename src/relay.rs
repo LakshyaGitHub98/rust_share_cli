@@ -185,7 +185,7 @@ struct Pending {
 
 type Invites = Mutex<HashMap<Token, Pending>>;
 
-pub(crate) fn serve(bind: SocketAddr, pfx: &OsStr) -> io::Result<()> {
+pub(crate) fn serve(bind: SocketAddr, pfx: Option<&OsStr>) -> io::Result<()> {
     let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     backend.set_nonblocking(true)?;
     let key = random_token()?;

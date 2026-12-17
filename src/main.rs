@@ -61,11 +61,13 @@ Options:
 const RELAY_HELP: &str = "\
 Run a TLS relay on a Windows server. Both peers make outbound TLS connections.
 
-Usage: rustshare relay <IP:PORT> <CERTIFICATE.pfx>
+Usage: rustshare relay <IP:PORT> <--self-signed|CERTIFICATE.pfx>
 
-The PFX must include the server certificate and private key. Provide its password
-in the RUSTSHARE_PFX_PASSWORD environment variable. The selected TCP port must be
-reachable by both peers. The relay can read traffic, so run it on a server you trust.
+Use --self-signed to generate a certificate for this run. Copy the SHA-256
+fingerprint directly from the relay console into 'rustshare host --pin'.
+A PFX must include the server certificate and private key. Set its password in
+RUSTSHARE_PFX_PASSWORD. The TCP port must be reachable by both peers.
+The relay can read traffic, so run it on a server you trust.
 
 Options:
   -h, --help  Print help";
@@ -82,7 +84,7 @@ enum Command {
     #[cfg(windows)]
     Relay {
         bind: std::net::SocketAddr,
-        pfx: OsString,
+        pfx: Option<OsString>,
     },
     Join {
         code: NonZeroU16,
@@ -135,12 +137,12 @@ fn parse_command(arguments: &[OsString]) -> Result<Command, &'static str> {
                 .ok_or("Give the relay a listen address, for example 0.0.0.0:443.")?;
             Ok(Command::Relay {
                 bind,
-                pfx: pfx.clone(),
+                pfx: (pfx != "--self-signed").then(|| pfx.clone()),
             })
         }
         #[cfg(windows)]
         [command, ..] if command == "relay" => {
-            Err("Usage: rustshare relay <IP:PORT> <CERTIFICATE.pfx>")
+            Err("Usage: rustshare relay <IP:PORT> <--self-signed|CERTIFICATE.pfx>")
         }
         [command, code, options @ ..] if command == "join" => {
             let request_control = match options {
@@ -222,7 +224,7 @@ fn main() -> ExitCode {
             relay::join(&invite, request_control),
         ),
         #[cfg(windows)]
-        Command::Relay { bind, pfx } => ("run the TLS relay", relay::serve(bind, &pfx)),
+        Command::Relay { bind, pfx } => ("run the TLS relay", relay::serve(bind, pfx.as_deref())),
         Command::Join {
             code,
             request_control,
